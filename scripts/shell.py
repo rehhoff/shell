@@ -5,6 +5,7 @@ Single file, Python >= 3.8, standard library only.
 Exit codes: 0 ok, 1 check failed, 2 usage error, 3 refused.
 """
 import argparse
+import copy
 import datetime
 import hashlib
 import json
@@ -13,8 +14,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATES = os.path.join(PLUGIN_ROOT, "templates")
 SHELL_DIR = ".shell"
@@ -22,7 +25,14 @@ MEMORY_NAMES = ("project", "state", "log", "decisions", "knowledge")
 DEFAULT_CONFIG = {
     "schema": 1, "shell_version": VERSION, "project": "", "created": "",
     "log_keep": 15, "brief_max_chars": 6000, "brief_log_entries": 3, "stale_commits": 5,
+    "autosave": {"enabled": True, "min_turns": 3, "max_minutes": 20},
+    "auto_commit": True, "auto_milestones": True,
 }
+# Pathspec that leaves out shell's own files (memory + managed instruction files), see DESIGN.md 11.2.
+NONMEM = ["--", ".", ":(exclude).shell", ":(exclude)AGENTS.md", ":(exclude)CLAUDE.md"]
+MEMORY_PATHS = (".shell", "AGENTS.md", "CLAUDE.md")
+AUTOSAVE_FILE = "shell-autosave.json"
+OFFER_LIMIT = 8
 BEGIN_PREFIX = "<!-- shell:begin"
 BEGIN_LINE = BEGIN_PREFIX + " (managed by the shell plugin: edit .shell/ files, then run sync) -->"
 END_LINE = "<!-- shell:end -->"
@@ -85,13 +95,32 @@ def age_text(iso):
     return "%dd ago" % (secs // 86400)
 
 
+def git_run(root, args, timeout=10):
+    """Run git in root; return (returncode, stdout, stderr). returncode is None on timeout or missing git."""
+    try:
+        proc = subprocess.Popen(["git"] + list(args), cwd=root, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        return None, "", str(exc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.terminate()  # SIGTERM first so git can remove its lock files
+        try:
+            proc.communicate(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        return None, "", "timeout"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "", str(exc)
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
 def git(root, *args, timeout=10):
     """Run git in root; return stdout text, or None on any failure (not a repo, no git, timeout)."""
-    try:
-        proc = subprocess.run(["git"] + list(args), cwd=root, capture_output=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
+    code, out, _ = git_run(root, args, timeout)
+    return out if code == 0 else None
 
 
 def short_head(root):
@@ -99,11 +128,11 @@ def short_head(root):
     return out.strip() if out and out.strip() else "-"
 
 
-def commits_since(root, head):
-    """Commits after `head` on HEAD, or None when head is unusable (unknown, no git)."""
+def commits_since(root, head, timeout=10):
+    """Non-memory commits after `head` on HEAD, or None when head is unusable (unknown, no git)."""
     if not head or head == "-":
         return None
-    out = git(root, "rev-list", "--count", head + "..HEAD")
+    out = git(root, "rev-list", "--count", head + "..HEAD", *NONMEM, timeout=timeout)  # memory-only commits do not count
     return int(out.strip()) if out and out.strip().isdigit() else None
 
 
@@ -143,9 +172,27 @@ def read_mem(root, name):
     return read_text(path) if os.path.isfile(path) else ""
 
 
+def merge_config(cfg, data):
+    """Overlay user data on defaults; wrong-typed autosave/auto_* values fall back to the defaults."""
+    cfg.update({k: v for k, v in data.items() if k not in ("autosave", "auto_commit", "auto_milestones")})
+    auto = dict(DEFAULT_CONFIG["autosave"])
+    given = data.get("autosave")
+    if isinstance(given, dict):
+        if isinstance(given.get("enabled"), bool):
+            auto["enabled"] = given["enabled"]
+        for key, floor in (("min_turns", 1), ("max_minutes", 0)):
+            val = given.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= floor:
+                auto[key] = val
+    cfg["autosave"] = auto
+    for key in ("auto_commit", "auto_milestones"):
+        cfg[key] = data[key] if isinstance(data.get(key), bool) else DEFAULT_CONFIG[key]
+    return cfg
+
+
 def load_config(root):
     """Return (config with defaults, error message or None)."""
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     path = shell_path(root, "shell.json")
     cfg["project"] = os.path.basename(root)
     if not os.path.isfile(path):
@@ -156,8 +203,12 @@ def load_config(root):
             raise ValueError("not an object")
     except ValueError as exc:
         return cfg, ".shell/shell.json is invalid: %s" % exc
-    cfg.update(data)
-    return cfg, None
+    return merge_config(cfg, data), None
+
+
+def global_dir():
+    """User-level shell directory: $SHELL_HOME, else ~/.shell."""
+    return os.environ.get("SHELL_HOME") or os.path.join(os.path.expanduser("~"), ".shell")
 
 
 def require_shell(root):
@@ -420,6 +471,180 @@ def blob_hash(path):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
+# --------------------------------------------------------------------------- autosave: fingerprint, state, auto-commit
+
+def git_dir(root, timeout=10):
+    out = git(root, "rev-parse", "--absolute-git-dir", timeout=timeout)
+    return out.strip() if out and out.strip() else None
+
+
+def has_head(root, timeout=10):
+    code, _, _ = git_run(root, ["rev-parse", "--verify", "-q", "HEAD"], timeout)
+    return code == 0
+
+
+def fingerprint(root, timeout=10):
+    """Change fingerprint of the project ignoring shell's own files (DESIGN.md 11.2).
+
+    None when it cannot be computed (not a git repo, git missing, a git call timed out)."""
+    if not git_dir(root, timeout):
+        return None
+    digest = hashlib.sha256()
+    code, _, _ = git_run(root, ["rev-parse", "--verify", "-q", "HEAD"], timeout)
+    if code is None:
+        return None
+    if code == 0:  # a repository without commits has neither a last commit nor a diff against HEAD
+        last = git(root, "log", "-1", "--format=%H", *NONMEM, timeout=timeout)
+        diff = git(root, "--no-optional-locks", "diff", "HEAD", "--no-ext-diff", "--binary", *NONMEM,
+                   timeout=timeout)
+        if last is None or diff is None:
+            return None
+        digest.update(last.strip().encode() + b"\0" + diff.encode("utf-8", "surrogateescape") + b"\0")
+    others = git(root, "ls-files", "--others", "--exclude-standard", "-z", *NONMEM, timeout=timeout)
+    if others is None:
+        return None
+    for name in sorted(n for n in others.split("\0") if n):
+        try:
+            st = os.lstat(os.path.join(root, name))
+        except OSError:
+            continue
+        digest.update(("%s\0%d\0%d\n" % (name, st.st_size, st.st_mtime_ns)).encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
+
+
+def change_summary(root, timeout=10):
+    """(changed tracked files, untracked files), shell's own files excluded."""
+    changed = git(root, "--no-optional-locks", "diff", "HEAD", "--name-only", "-z", *NONMEM, timeout=timeout)
+    others = git(root, "ls-files", "--others", "--exclude-standard", "-z", *NONMEM, timeout=timeout)
+    split = lambda out: sorted(n for n in (out or "").split("\0") if n)  # noqa: E731
+    return split(changed), split(others)
+
+
+AUTOSAVE_DEFAULT = {"saved_fp": None, "last_fp": None, "pending_turns": 0, "first_unsaved_at": None,
+                    "force": False, "saved_at": None, "auto_logged_fp": None}
+
+
+def autosave_path(root, timeout=10):
+    gd = git_dir(root, timeout)
+    return os.path.join(gd, AUTOSAVE_FILE) if gd else None
+
+
+def read_autosave(path):
+    """Autosave state dict, or None when the file is missing or unusable."""
+    try:
+        data = json.loads(read_text(path))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = dict(AUTOSAVE_DEFAULT)
+    state.update({k: data[k] for k in AUTOSAVE_DEFAULT if k in data})
+    try:
+        state["pending_turns"] = int(state["pending_turns"])
+    except (TypeError, ValueError):
+        state["pending_turns"] = 0
+    state["force"] = state["force"] is True
+    return state
+
+
+def write_autosave(path, state):
+    """Atomic write: temp file in the same directory, then rename."""
+    fd, tmp = tempfile.mkstemp(prefix=".shell-autosave-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def memory_is_behind(root, timeout=10):
+    """True when non-memory commits exist that state.md `head` does not cover."""
+    newest = git(root, "log", "-1", "--format=%H", *NONMEM, timeout=timeout)
+    if not newest or not newest.strip():
+        return False
+    head = split_frontmatter(read_mem(root, "state").split("\n"))[0].get("head", "-")
+    count = commits_since(root, head, timeout)
+    return count is None or count > 0
+
+
+def fresh_autosave(root, cur, timeout=10):
+    """State for a clone that has none: the current tree counts as saved, unless memory lags behind commits."""
+    state = dict(AUTOSAVE_DEFAULT)
+    state.update(saved_fp=cur, last_fp=cur, force=memory_is_behind(root, timeout))
+    return state
+
+
+def mark_saved(root):
+    """`save` bookkeeping: the current fingerprint becomes the saved one. No-op outside git."""
+    cur, path = fingerprint(root), autosave_path(root)
+    if cur is None or path is None:
+        return
+    state = dict(AUTOSAVE_DEFAULT)
+    state.update(saved_fp=cur, last_fp=cur, saved_at=now().isoformat())
+    write_autosave(path, state)
+
+
+def unsaved_info(root):
+    """(files changed, commits) when the tree differs from the last save, else None."""
+    cur, path = fingerprint(root), autosave_path(root)
+    if cur is None or path is None:
+        return None
+    state = read_autosave(path)
+    saved = state["saved_fp"] if state else None
+    if not saved or cur == saved:
+        return None
+    changed, others = change_summary(root)
+    head = split_frontmatter(read_mem(root, "state").split("\n"))[0].get("head", "-")
+    return len(set(changed) | set(others)), commits_since(root, head) or 0
+
+
+def auto_commit(root, cfg, summary, timeout=10, force_off=None):
+    """Commit memory paths only (DESIGN.md 11.6). Returns {"status": committed|skipped|warning, ...}."""
+    def skipped(reason):
+        return {"status": "skipped", "reason": reason}
+
+    if force_off:
+        return skipped(force_off)
+    if not cfg.get("auto_commit", True):
+        return skipped("auto_commit is false")
+    gd = git_dir(root, timeout)
+    if not gd:
+        return skipped("not a git repository")
+    if not has_head(root, timeout):
+        return skipped("no commits yet")
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"):
+        if os.path.exists(os.path.join(gd, marker)):
+            return skipped("merge/rebase/cherry-pick/revert/bisect in progress")
+    paths = [p for p in MEMORY_PATHS if os.path.exists(os.path.join(root, p))]
+    if not paths:
+        return skipped("no memory paths")
+    code, _, err = git_run(root, ["add", "--"] + paths, timeout)
+    if code != 0:
+        return {"status": "warning", "reason": "git add failed: " + (err.strip().splitlines() or ["?"])[-1]}
+    code, out, _ = git_run(root, ["status", "--porcelain", "--"] + paths, timeout)
+    if code == 0 and not out.strip():
+        return skipped("nothing to commit")
+    message = "shell: save — " + (summary.strip().splitlines() or [""])[0][:200]
+    code, out, err = git_run(root, ["commit", "-q", "-m", message, "--only", "--"] + paths, timeout)
+    if code != 0:
+        text = (err.strip() or out.strip()).splitlines()
+        return {"status": "warning", "reason": "git commit failed: " + (text[-1] if text else "unknown error")}
+    return {"status": "committed", "sha": short_head(root), "message": message}
+
+
+def commit_text(result):
+    if result["status"] == "committed":
+        return "committed %s: %s" % (result["sha"], result["message"])
+    if result["status"] == "skipped":
+        return "commit skipped: %s" % result["reason"]
+    return "warning: memory saved but not committed (%s)" % result["reason"]
+
+
 # --------------------------------------------------------------------------- doctor
 
 def diagnose(root):
@@ -490,6 +715,18 @@ def diagnose(root):
         add("multi-active", "warn", "more than one active milestone", ".shell/memory/project.md")
     elif not active and any(not m["done"] for m in miles):
         add("no-active", "warn", "open milestones exist but none is (active)", ".shell/memory/project.md")
+    if cfg["auto_milestones"]:
+        bare = [m["id"] for m in miles if not m["done"] and not m["done_when"]]
+        if bare:
+            add("milestone-done-when", "warn", "open milestone(s) without a 'done when' criterion: %s "
+                "(autosave cannot close them): run milestone add --done-when, or edit project.md" % ", ".join(bare),
+                ".shell/memory/project.md")
+    if cfg["autosave"]["enabled"] or cfg["auto_commit"]:
+        if not git_dir(root):
+            add("autosave-no-git", "warn", "not a git repository: autosave and auto-commit are inactive")
+        elif git_run(root, ["check-ignore", "-q", ".shell/shell.json"])[0] == 0 and cfg["auto_commit"]:
+            add("memory-ignored", "warn", ".shell/ is git-ignored: auto-commit cannot commit memory",
+                ".shell/shell.json")
     head = split_frontmatter(state.split("\n"))[0].get("head", "-")
     since = commits_since(root, head)
     if since is not None and since >= cfg["stale_commits"]:
@@ -526,7 +763,7 @@ def preferences_source(explicit):
         if not os.path.isfile(explicit):
             raise ShellError("--prefs file not found: %s" % explicit, 2)
         return explicit
-    home = os.path.join(os.path.expanduser("~"), ".shell", "preferences.md")
+    home = os.path.join(global_dir(), "preferences.md")
     return home if os.path.isfile(home) else os.path.join(TEMPLATES, "preferences.md")
 
 
@@ -592,7 +829,7 @@ def cmd_sync(args, root):
     require_shell(root)
     pulled = False
     if args.pull_prefs:
-        src = os.path.join(os.path.expanduser("~"), ".shell", "preferences.md")
+        src = os.path.join(global_dir(), "preferences.md")
         if not os.path.isfile(src):
             raise ShellError("no ~/.shell/preferences.md to pull", 2)
         write_text(shell_path(root, "preferences.md"), read_text(src))
@@ -642,9 +879,11 @@ def cmd_doctor(args, root):
 
 MS_RE = re.compile(r"^- \[([ xX])\] (M\d+): (.*)$")
 DONE_RE = re.compile(r" — done (\d{4}-\d{2}-\d{2})$")
+DONE_WHEN = " — done when: "
 
 
 def parse_milestones(lines):
+    """Line format: `- [ ] M2: Title (active) — done when: criterion — done 2026-12-14` (criterion optional)."""
     rng = section_range(lines, "Milestones")
     out = []
     for i in range(*rng) if rng else []:
@@ -655,18 +894,30 @@ def parse_milestones(lines):
         done_m = DONE_RE.search(title)
         if done_m:
             title = title[:done_m.start()]
-        active = title.endswith(ACTIVE)
-        if active:
-            title = title[:-len(ACTIVE)]
-        out.append({"line": i, "id": match.group(2), "title": title, "done": match.group(1) != " ",
-                    "active": active, "date": done_m.group(1) if done_m else None})
+        head, _, criterion = title.partition(DONE_WHEN)
+        criterion = criterion.strip()
+        active = False
+        for part in ("head", "criterion"):  # the active marker may sit on either side of the criterion
+            text = head if part == "head" else criterion
+            if text.endswith(ACTIVE):
+                active = True
+                text = text[:-len(ACTIVE)]
+            if part == "head":
+                head = text
+            else:
+                criterion = text.strip()
+        out.append({"line": i, "id": match.group(2), "title": head, "done": match.group(1) != " ",
+                    "active": active, "date": done_m.group(1) if done_m else None,
+                    "done_when": criterion or None})
     return out
 
 
 def render_milestone(m):
-    return "- [%s] %s: %s%s%s" % ("x" if m["done"] else " ", m["id"], m["title"],
-                                  " — done " + m["date"] if m["done"] else "",
-                                  ACTIVE if m["active"] and not m["done"] else "")
+    done = m["done"]
+    return "- [%s] %s: %s%s%s%s" % ("x" if done else " ", m["id"], m["title"],
+                                    ACTIVE if m["active"] and not done else "",
+                                    DONE_WHEN + m["done_when"] if m.get("done_when") else "",
+                                    " — done " + m["date"] if done else "")
 
 
 def load_memory(root):
@@ -689,24 +940,38 @@ def field(label, text):
     return "%s %s" % (label, text) if "\n" not in text else "%s\n%s" % (label, text)
 
 
+def active_milestone(mem):
+    return next((m for m in mem["milestones"] if m["active"] and not m["done"]), None)
+
+
 def milestone_summary(mem):
     done = sum(1 for m in mem["milestones"] if m["done"])
-    active = next((m for m in mem["milestones"] if m["active"] and not m["done"]), None)
+    active = active_milestone(mem)
     return done, len(mem["milestones"]), ("%s %s" % (active["id"], active["title"]) if active else None)
 
 
-def compose_brief(root, max_chars=None):
+def compose_brief(root, max_chars=None, source=None):
     mem = load_memory(root)
     cfg = mem["cfg"]
     max_chars = max_chars or cfg["brief_max_chars"]
     done, total, active = milestone_summary(mem)
+    criterion = (active_milestone(mem) or {}).get("done_when")
+    if active and criterion:
+        active += " (done when: %s)" % criterion
     blockers = mem["blockers"]
     if re.sub(r"[-*.\s]", "", blockers).lower() in ("", "none"):
         blockers = "none"
     since = commits_since(root, mem["head"])
-    tail = []
+    tail, unsaved = [], None
     if since:
         tail.append("%d commit(s) since last save → memory may be stale; reconcile with `git log` first." % since)
+    if cfg["autosave"]["enabled"]:
+        unsaved = unsaved_info(root)
+        if unsaved:
+            tail.append("Unsaved work since last save (%d files changed, %d commits) → reconcile state.md with it, "
+                        "then save." % unsaved)
+    if source == "compact":
+        tail.append("Context was compacted: save shell memory before continuing.")
     tail.append("Protocol: AGENTS.md. Save before ending: /shell:save (or update .shell/memory/state.md + log.md).")
     tail_text = "\n".join(tail)
 
@@ -740,7 +1005,8 @@ def compose_brief(root, max_chars=None):
         text = body(0, 1)[:keep].rstrip() + "…\n" + tail_text
         if len(text) > max_chars:
             text = text[:max_chars - 1] + "…"
-    return {"project": cfg["project"], "text": text, "commits_since_save": since, "stale": bool(since)}
+    return {"project": cfg["project"], "text": text, "commits_since_save": since, "stale": bool(since),
+            "unsaved": bool(unsaved)}
 
 
 def cmd_brief(args, root):
@@ -767,26 +1033,202 @@ def resolve_hook_root(args, data):
     return None
 
 
-def cmd_hook(args, _root):
-    """SessionStart hook: must never fail a session, so every error is swallowed."""
+HOOK_FORMATS = ("claude", "codex", "antigravity")
+
+
+def read_hook_input():
+    """Hook stdin as a dict; anything unreadable or not a JSON object is {}."""
     try:
-        data = {}
-        if sys.stdin is not None and not sys.stdin.isatty():
-            try:
-                data = json.loads(sys.stdin.read() or "{}")
-            except ValueError:
-                data = {}
-        data = data if isinstance(data, dict) else {}
-        root = resolve_hook_root(args, data)
-        if root is None or args.format not in ("claude", "codex", "antigravity"):
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        data = json.loads(sys.stdin.read() or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def hook_candidates(args, data):
+    cands = [getattr(args, "root", None), data.get("cwd")]
+    paths = data.get("workspacePaths")
+    cands += paths if isinstance(paths, list) else []
+    return cands + [os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()]
+
+
+def resolve_hook_root(args, data):
+    """First candidate directory (stdin cwd, workspacePaths, env, cwd) that contains .shell/."""
+    for cand in hook_candidates(args, data):
+        if isinstance(cand, str) and cand and os.path.isdir(cand):
+            root = find_root(cand)
+            if os.path.isdir(shell_path(root)):
+                return root
+    return None
+
+
+def init_offer(args, data):
+    """Once-per-repo offer text (DESIGN.md 11.7) for a git repo without .shell/, else None."""
+    root = None
+    for cand in hook_candidates(args, data):
+        if isinstance(cand, str) and cand and os.path.isdir(cand):
+            top = find_root(cand)
+            if os.path.exists(os.path.join(top, ".git")):
+                root = top
+                break
+    if root is None or os.path.isdir(shell_path(root)):
+        return None
+    real = os.path.realpath(root)
+    if real == os.path.realpath(os.path.expanduser("~")):
+        return None
+    state_path = os.path.join(global_dir(), "state.json")
+    offered = []
+    try:
+        data_in = json.loads(read_text(state_path))
+        if isinstance(data_in, dict) and isinstance(data_in.get("offered"), list):
+            offered = [o for o in data_in["offered"] if isinstance(o, str)]
+    except (OSError, ValueError):
+        pass
+    if real in offered:
+        return None
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+    write_autosave(state_path, {"offered": offered + [real]})  # record first: never offer twice
+    found = [src["path"] for src in leftover_sources(root, find_sources(root))]
+    how = "shell init skill"
+    if found:
+        how += " — or analyze, since agent files exist: " + ", ".join(found[:OFFER_LIMIT])
+    return ("shell: this repository has no shell memory. In your first reply, offer the user in one sentence to "
+            "set it up (%s). If they decline, do not raise it again." % how)
+
+
+def minutes_since(iso):
+    try:
+        then = datetime.datetime.fromisoformat(iso)
+    except (ValueError, TypeError):
+        return None
+    current = datetime.datetime.now(then.tzinfo) if then.tzinfo else datetime.datetime.now()
+    return (current - then).total_seconds() / 60.0
+
+
+def autosave_text(cfg):
+    script = 'python3 "%s"' % os.path.abspath(__file__)
+    if cfg["auto_milestones"]:
+        miles = ('(3) if the active milestone\'s "done when" is met, run milestone done and start the next one, '
+                 "and tell the user in one line, ")
+    else:
+        miles = ('(3) if the active milestone\'s "done when" looks met, ask the user before running milestone done, ')
+    return ("shell autosave: project changed since the last memory save. Before finishing, update shell memory "
+            "silently and briefly: (1) state.md Now / Next steps / Blockers, (2) new facts → knowledge.md, "
+            "decisions → decisions.md, " + miles +
+            '(4) run: %s save --by "<model>" --summary "<one line>" [--item ...]. '
+            "Do not ask the user anything for this. Then finish your reply." % script)
+
+
+def hook_stop(args, data, root):
+    """Throttled autosave prompt (DESIGN.md 11.4). Returns the instruction text, or None for silence."""
+    cfg, _ = load_config(root)
+    auto = cfg["autosave"]
+    if not auto["enabled"]:
+        return None
+    if data.get("continuationActive" if args.format == "antigravity" else "stop_hook_active"):
+        return None
+    cur, path = fingerprint(root), autosave_path(root)
+    if cur is None or path is None:
+        return None
+    original = read_autosave(path)
+    state = dict(original) if original else fresh_autosave(root, cur)
+    if cur == state["saved_fp"] and not state["force"]:
+        state.update(last_fp=cur, pending_turns=0, first_unsaved_at=None)
+        if state != original:
+            write_autosave(path, state)
+        return None
+    if cur != state["last_fp"]:
+        state["pending_turns"] += 1
+        state["first_unsaved_at"] = state["first_unsaved_at"] or now().isoformat()
+        state["last_fp"] = cur
+    waited = minutes_since(state["first_unsaved_at"])
+    triggered = (state["force"] or state["pending_turns"] >= auto["min_turns"]
+                 or (waited is not None and waited >= auto["max_minutes"]))
+    write_autosave(path, state)
+    return autosave_text(cfg) if triggered else None
+
+
+def hook_pre_compact(args, data, root):
+    cfg, _ = load_config(root)
+    if not cfg["autosave"]["enabled"]:
+        return
+    cur, path = fingerprint(root), autosave_path(root)
+    if cur is None or path is None:
+        return
+    state = read_autosave(path) or fresh_autosave(root, cur)
+    if cur != state["saved_fp"]:
+        state["force"] = True
+    write_autosave(path, state)
+
+
+def hook_session_end(args, data, root):
+    """Safety net: log an auto entry when the session ends with unsaved work. Budget: ~1 s per git call."""
+    started = time.monotonic()
+    cfg, _ = load_config(root)
+    if not cfg["autosave"]["enabled"]:
+        return
+    cur, path = fingerprint(root, 1), autosave_path(root, 1)
+    if cur is None or path is None:
+        return
+    state = read_autosave(path)
+    if not state or not state["saved_fp"] or cur == state["saved_fp"] or state["auto_logged_fp"] == cur:
+        return
+    changed, others = change_summary(root, 1)
+    head = split_frontmatter(read_mem(root, "state").split("\n"))[0].get("head", "-")
+    subjects = []
+    if head and head != "-":
+        log = git(root, "log", "--format=%h %s", "-n", "10", head + "..HEAD", *NONMEM, timeout=1)
+        subjects = [ln for ln in (log or "").splitlines() if ln.strip()]
+    bullets = ["Session ended without a save: reconcile state.md with the items below, then save."]
+    bullets += ["commit " + ln for ln in subjects]
+    files = ["changed " + n for n in changed] + ["untracked " + n for n in others]
+    bullets += files[:15]
+    if len(files) > 15:
+        bullets.append("... and %d more file(s)" % (len(files) - 15))
+    out = git(root, "rev-parse", "--short", "HEAD", timeout=1)
+    stamp = now()
+    entry = "\n".join(["## %s · auto (session ended unsaved) · %s" % (
+        stamp.strftime("%Y-%m-%d %H:%M"), out.strip() if out and out.strip() else "-")] + ["- " + b for b in bullets])
+    prepend_log_entry(root, cfg, entry, stamp)
+    state["auto_logged_fp"] = cur
+    write_autosave(path, state)
+    if time.monotonic() - started < 1.5:
+        auto_commit(root, cfg, "auto (session ended unsaved)", timeout=1)
+
+
+def cmd_hook(args, _root):
+    """Hook entry point: must never fail a session, so every error is swallowed (no output, exit 0)."""
+    try:
+        data = read_hook_input()
+        if args.format not in HOOK_FORMATS:
             return 0
-        text = compose_brief(root)["text"]
-        if args.format == "antigravity":
-            payload = {"injectSteps": [{"userMessage": text}]}
-        else:
-            payload = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
-        sys.stdout.write(json.dumps(payload))
-        sys.stdout.write("\n")
+        root = resolve_hook_root(args, data)
+        text = None
+        if args.event == "session-start":
+            if root is None:
+                text = init_offer(args, data)
+            else:
+                text = compose_brief(root, source=data.get("source"))["text"]
+        elif root is None:
+            return 0
+        elif args.event == "stop":
+            text = hook_stop(args, data, root)
+            if text:
+                sys.stdout.write(json.dumps({"decision": "continue" if args.format == "antigravity" else "block",
+                                             "reason": text}) + "\n")
+            return 0
+        elif args.event == "pre-compact":
+            hook_pre_compact(args, data, root)
+        elif args.event == "session-end":
+            hook_session_end(args, data, root)
+        if text:
+            if args.format == "antigravity":
+                payload = {"injectSteps": [{"userMessage": text}]}
+            else:
+                payload = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+            sys.stdout.write(json.dumps(payload) + "\n")
     except Exception:  # noqa: BLE001 - deliberate: hooks print nothing on failure
         pass
     return 0
@@ -802,15 +1244,21 @@ def cmd_status(args, root):
     since = commits_since(root, mem["head"])
     goal = mem["goal"].split("\n")[0]
     next_step = mem["next"][0] if mem["next"] else None
+    criterion = (active_milestone(mem) or {}).get("done_when")
     if args.json:
-        emit({"project": mem["cfg"]["project"], "goal": goal, "milestones_done": done,
-              "milestones_total": total, "active": active, "next_step": next_step,
-              "last_save": mem["updated"] or None, "commits_since_save": since,
-              "errors": errors, "warnings": warns})
+        result = {"project": mem["cfg"]["project"], "goal": goal, "milestones_done": done,
+                  "milestones_total": total, "active": active, "next_step": next_step,
+                  "last_save": mem["updated"] or None, "commits_since_save": since,
+                  "errors": errors, "warnings": warns}
+        if criterion:  # only present when set, so the key set of v0.1.0 output is unchanged otherwise
+            result["active_done_when"] = criterion
+        emit(result)
         return 0
     print("shell: %s" % mem["cfg"]["project"])
     print("Goal:       %s" % goal)
     print("Milestones: %d/%d done · active: %s" % (done, total, active or "none"))
+    if criterion:
+        print("Done when:  %s" % criterion)
     print("Next:       %s" % (next_step or "(none)"))
     since_text = "" if since is None else " · %d commit(s) since" % since
     print("Last save:  %s%s" % (age_text(mem["updated"]), since_text))
@@ -820,15 +1268,8 @@ def cmd_status(args, root):
 
 # --------------------------------------------------------------------------- save, milestone, decide
 
-def cmd_save(args, root):
-    require_shell(root)
-    cfg, _ = load_config(root)
-    stamp, head = now(), short_head(root)
-    state_path = mem_path(root, "state")
-    write_text(state_path, set_frontmatter(read_mem(root, "state"),
-                                           {"updated": stamp.isoformat(), "head": head, "by": args.by}))
-    heading = "## %s · %s · %s" % (stamp.strftime("%Y-%m-%d %H:%M"), args.by, head)
-    entry = "\n".join([heading, "- " + args.summary] + ["- " + item for item in args.item])
+def prepend_log_entry(root, cfg, entry, stamp):
+    """Prepend `entry` to log.md and rotate entries beyond log_keep into the archive. Returns rotated entries."""
     text = set_frontmatter(read_mem(root, "log"), {"updated": stamp.isoformat()})
     header, entries = split_log(text)
     entries.insert(0, entry)
@@ -848,12 +1289,32 @@ def cmd_save(args, root):
         # Moved entries are newer than anything already archived.
         write_text(archive, join_log(arch_header, items + arch_entries))
     write_text(mem_path(root, "log"), join_log(header, entries))
-    result = {"head": head, "by": args.by, "updated": stamp.isoformat(), "rotated": len(moved), "entry": heading[3:]}
+    return moved
+
+
+def cmd_save(args, root):
+    require_shell(root)
+    cfg, _ = load_config(root)
+    stamp, head = now(), short_head(root)
+    state_path = mem_path(root, "state")
+    write_text(state_path, set_frontmatter(read_mem(root, "state"),
+                                           {"updated": stamp.isoformat(), "head": head, "by": args.by}))
+    heading = "## %s · %s · %s" % (stamp.strftime("%Y-%m-%d %H:%M"), args.by, head)
+    entry = "\n".join([heading, "- " + args.summary] + ["- " + item for item in args.item])
+    moved = prepend_log_entry(root, cfg, entry, stamp)
+    try:
+        mark_saved(root)
+    except Exception as exc:  # noqa: BLE001 - autosave bookkeeping must not fail a save
+        sys.stderr.write("shell: warning: could not update autosave state: %s\n" % exc)
+    commit = auto_commit(root, cfg, args.summary, force_off="--no-commit given" if args.no_commit else None)
+    result = {"head": head, "by": args.by, "updated": stamp.isoformat(), "rotated": len(moved),
+              "entry": heading[3:], "commit": commit}
     if args.json:
         emit(result)
     else:
         print("saved: %s (head %s)%s" % (heading[3:], head, ", rotated %d entr%s" % (
             len(moved), "y" if len(moved) == 1 else "ies") if moved else ""))
+        print(commit_text(commit))
     return 0
 
 
@@ -874,7 +1335,9 @@ def cmd_milestone(args, root):
         raise ShellError("project.md has no '## Milestones' section", 1)
     if args.action == "add":
         number = max([int(m["id"][1:]) for m in miles] + [0]) + 1
-        new = {"id": "M%d" % number, "title": args.value, "done": False, "active": False, "date": None}
+        criterion = " ".join((getattr(args, "done_when", None) or "").split())
+        new = {"id": "M%d" % number, "title": " ".join(args.value.split()), "done": False, "active": False,
+               "date": None, "done_when": criterion or None}
         last = max([m["line"] for m in miles] + [i for i in range(*rng) if lines[i].strip()] + [rng[0] - 1])
         lines.insert(last + 1, render_milestone(new))
         message = "added %s" % new["id"]
@@ -1132,8 +1595,12 @@ def build_parser():
     hook = add("hook", "host hook entry points")
     hsub = hook.add_subparsers(dest="event", metavar="EVENT")
     hsub.required = True
-    sp = add("session-start", "emit the briefing for a SessionStart hook", parent=hsub)
-    sp.add_argument("--format", default="claude", help="claude | codex | antigravity")
+    for event, text in (("session-start", "emit the briefing (or the one-time init offer) for a SessionStart hook"),
+                        ("stop", "throttled autosave prompt for a Stop hook"),
+                        ("pre-compact", "flag memory for saving before context compaction"),
+                        ("session-end", "log unsaved work when a session ends")):
+        sp = add(event, text, parent=hsub)
+        sp.add_argument("--format", default="claude", help="claude | codex | antigravity")
     add("analyze", "report agent-context sources, checks and a recommendation", json_flag=True)
     sp = add("snapshot", "record the before-state for a restructure")
     sp.add_argument("--out", metavar="FILE", help="default: <git-dir>/shell-snapshot.json")
@@ -1145,7 +1612,8 @@ def build_parser():
     sp.add_argument("--allow", nargs="*", default=[], metavar="PATH", help="extra paths allowed to change")
     sp = add("doctor", "check memory health", json_flag=True)
     sp.add_argument("--fix", action="store_true", help="apply safe fixes (missing files, sync)")
-    sp = add("save", "stamp state.md and prepend a log entry", json_flag=True)
+    sp = add("save", "stamp state.md, prepend a log entry, auto-commit memory", json_flag=True)
+    sp.add_argument("--no-commit", action="store_true", help="do not auto-commit memory files")
     sp.add_argument("--by", required=True, metavar="AGENT")
     sp.add_argument("--summary", required=True)
     sp.add_argument("--item", action="append", default=[], metavar="TEXT", help="extra log bullet (repeatable)")
@@ -1154,7 +1622,10 @@ def build_parser():
     msub.required = True
     add("list", "list milestones", parent=msub, json_flag=True)
     for action, meta in (("add", "TITLE"), ("start", "ID"), ("done", "ID")):
-        add(action, "%s a milestone" % action, parent=msub, json_flag=True).add_argument("value", metavar=meta)
+        sp = add(action, "%s a milestone" % action, parent=msub, json_flag=True)
+        sp.add_argument("value", metavar=meta)
+        if action == "add":
+            sp.add_argument("--done-when", metavar="TEXT", help="completion criterion")
     sp = add("decide", "append an ADR to decisions.md")
     sp.add_argument("--title", required=True)
     sp.add_argument("--context", required=True)

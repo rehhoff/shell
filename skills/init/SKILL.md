@@ -21,19 +21,20 @@ In this skill, `shell.py` means that command.
    - Scope: what is in, what is out.
    - Stack and key commands: language, framework, build, test, run, lint.
    - Constraints: deadlines, compatibility, rules, things never to do.
-   - Milestones: checklist, 3 to 6 items. Mark the first open one `(active)`.
+   - Milestones: checklist, 3 to 6 items. Mark the first open one `(active)`. Give each a `done when` criterion: one observable condition (for example "two devices sync offline edits"). Propose one per milestone.
    - Now: what is happening at this moment.
    - Next steps: ordered list. Item 1 is the very next action.
 4. Ask the user to confirm or correct each proposal. Offer choices if your host supports multiple-choice questions. If an answer is unclear or missing, ask a follow-up. Do not guess.
 5. Write the confirmed answers:
    - `.shell/memory/project.md`: sections `## Goal`, `## Scope`, `## Stack and commands`, `## Constraints`, `## Milestones`, `## Related docs`. Link README and other human docs under Related docs.
    - `.shell/memory/state.md`: sections `## Now`, `## Next steps`, `## Blockers and open questions`, `## Notes for the next session`.
-   - Milestone format: `- [ ] M1: Title (active)`. Only one `(active)`.
+   - Milestone format: `- [ ] M1: Title (active) — done when: <criterion>`. Only one `(active)`. Confirm every `done when` with the user. Or add them with `shell.py milestone add "<title>" --done-when "<criterion>"`.
    - Remove every `TODO(shell)` marker you filled in.
-6. Tell the user about preferences. They come from `~/.shell/preferences.md` if that file exists, else from the plugin default. The user can edit `.shell/preferences.md`, then run the `sync` skill.
+6. Tell the user that saving is automatic where the host runs hooks: the Stop hook prompts a silent save after enough changes, and memory is committed automatically by `save` (memory files only, never project code). Hosts without hooks rely on the protocol in `AGENTS.md`.
+   Tell the user about preferences. They come from `~/.shell/preferences.md` if that file exists, else from the plugin default. The user can edit `.shell/preferences.md`, then run the `sync` skill.
 7. Run `shell.py doctor`. Fix every error. Report warnings.
 8. Run `shell.py save --by "<your agent/model name>" --summary "Initialized shell memory"`.
-9. Suggest committing `.shell/`, `AGENTS.md` and `CLAUDE.md`. Ask before you commit. Never commit without a yes.
+9. Step 8 commits `.shell/`, `AGENTS.md` and `CLAUDE.md` automatically (memory only; not in a repo without commits, or when `auto_commit` is false). Do not ask. Report the commit line it prints.
 
 ## Rules
 - Never write secrets, tokens or credentials into memory files.

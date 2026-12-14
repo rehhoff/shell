@@ -1,4 +1,4 @@
-# shell — design spec (v0.1.0)
+# shell — design spec (v0.2.0)
 
 `shell` makes the AI agent an interchangeable shell around a repository. All durable
 agent context (goal, milestones, state, next step, decisions, knowledge, working
@@ -78,13 +78,16 @@ Claude-specific may follow below it.
 ```json
 {
   "schema": 1,
-  "shell_version": "0.1.0",
+  "shell_version": "0.2.0",
   "project": "<name>",
   "created": "2026-12-14",
   "log_keep": 15,
   "brief_max_chars": 6000,
   "brief_log_entries": 3,
-  "stale_commits": 5
+  "stale_commits": 5,
+  "autosave": { "enabled": true, "min_turns": 3, "max_minutes": 20 },
+  "auto_commit": true,
+  "auto_milestones": true
 }
 ```
 
@@ -285,3 +288,111 @@ editing the files directly — every step is described in plain terms.
    user, who explicitly marks it obsolete (then record it in log entry "dropped:").
 10. Commit on the branch: `shell: restructure agent context (lossless)`. Show `git diff --stat`
     vs tag. Rollback: `git switch - && git branch -D shell/restructure-<date>`.
+
+## 11. Autonomy (v0.2.0)
+
+Goal: hands-off. The user works on the project; shell keeps memory current without being asked.
+Every automatic behaviour is driven by hooks + `scripts/shell.py`; `AGENTS.md` carries the same
+rules in plain text for hosts or setups without hooks.
+
+### 11.1 Config additions (`.shell/shell.json`, defaults written by init, read with fallbacks)
+```json
+"autosave": { "enabled": true, "min_turns": 3, "max_minutes": 20 },
+"auto_commit": true,
+"auto_milestones": true
+```
+Missing keys → these defaults (repos initialized with v0.1.0 keep working).
+
+### 11.2 Change fingerprint
+Detects "project changed since last save", ignoring shell's own files.
+`fingerprint = sha256(` last commit touching non-memory paths
+(`git log -1 --format=%H -- . ':(exclude).shell' ':(exclude)AGENTS.md' ':(exclude)CLAUDE.md'`)
+`+` `git diff HEAD --no-ext-diff --binary` with the same excludes `+` sorted untracked files
+(`git ls-files --others --exclude-standard`, same excludes) each with size and mtime `)`.
+Memory-only commits (auto-commit) therefore never change the fingerprint. Non-git dir → no
+fingerprint → all autosave features off (brief still works).
+
+### 11.3 Local autosave state
+`<git-dir>/shell-autosave.json` (per clone, never committed):
+```json
+{"saved_fp": "...", "last_fp": "...", "pending_turns": 0, "first_unsaved_at": null,
+ "force": false, "saved_at": "ISO"}
+```
+`save` sets `saved_fp = last_fp = current`, resets `pending_turns`, `first_unsaved_at`, `force`.
+Missing file → treat current fingerprint as saved at first Stop (no save prompt on a clean start),
+except when state.md `head` differs from the newest non-memory commit (then `force`).
+Writes are atomic (temp file + rename). All hook paths swallow errors.
+
+### 11.4 Hooks
+
+| Event | Claude Code | Codex | Antigravity | Script | Effect |
+|---|---|---|---|---|---|
+| SessionStart | ✓ | ✓ | ✓ | `hook session-start` | Briefing (§6) or init offer (§11.7) |
+| Stop | ✓ | ✓ | ✓ | `hook stop` | Throttled autosave prompt |
+| PreCompact | ✓ | ✓ | – | `hook pre-compact` | Set `force` so the next Stop saves |
+| SessionEnd | ✓ | ✓ (≤3 s) | – | `hook session-end` | Script-only safety-net log entry |
+
+`hook stop` logic:
+1. No `.shell/`, autosave disabled, or loop guard set (`stop_hook_active` true for Claude/Codex,
+   `continuationActive` true for Antigravity) → print nothing, exit 0.
+2. `cur` = fingerprint. If `cur == saved_fp` and not `force` → reset counters, print nothing.
+3. If `cur != last_fp` → `pending_turns += 1`; set `first_unsaved_at` if null; `last_fp = cur`.
+4. Trigger if `force` or `pending_turns >= min_turns` or minutes since `first_unsaved_at >= max_minutes`.
+   Not triggered → persist state, print nothing.
+5. Triggered → emit continue-instruction (text in 11.5):
+   - claude/codex: `{"decision": "block", "reason": TEXT}`
+   - antigravity: `{"decision": "continue", "reason": TEXT}`
+
+`hook pre-compact`: set `force = true` (if fingerprint differs from saved). No output.
+`hook session-end`: if fingerprint differs from `saved_fp`: prepend a log entry
+`## <date time> · auto (session ended unsaved) · <head>` with bullets: commits since state.md
+head (subjects, max 10) and changed/untracked non-memory files (max 15); then auto-commit (§11.6).
+Do not touch state.md and do not update `saved_fp`, so the next briefing still flags unsaved work.
+Must finish < 2 s: use subprocess timeouts of 1 s per git call, skip steps on timeout.
+
+Briefing (§6) adds, when `cur != saved_fp`: `Unsaved work since last save (<n> files changed,
+<m> commits) → reconcile state.md with it, then save.` After a compaction start (`source` =
+`compact`) it adds: `Context was compacted: save shell memory before continuing.`
+
+### 11.5 Autosave instruction text (Stop reason)
+```
+shell autosave: project changed since the last memory save. Before finishing, update shell memory
+silently and briefly: (1) state.md Now / Next steps / Blockers, (2) new facts → knowledge.md,
+decisions → decisions.md, (3) if the active milestone's "done when" is met, run milestone done
+and start the next one, and tell the user in one line, (4) run: <SCRIPT> save --by "<model>"
+--summary "<one line>" [--item ...]. Do not ask the user anything for this. Then finish your reply.
+```
+`<SCRIPT>` = absolute path of the running shell.py (`python3 "<path>"`).
+
+### 11.6 Auto-commit
+After `save` (and the session-end entry), when `auto_commit` is true and the dir is a git repo:
+skip if a merge/rebase/cherry-pick/revert/bisect is in progress or HEAD is unborn;
+`git add -- .shell AGENTS.md CLAUDE.md` (only paths that exist), then
+`git commit -m "shell: save — <summary>" --only -- <same paths>` (no `--no-verify`).
+`--only` guarantees the user's other staged changes are not included. Nothing to commit → skip.
+Commit failure (e.g. pre-commit hook) → leave files, print a warning, exit 0 (memory is still
+saved on disk). Never push. `save --no-commit` disables per call.
+
+### 11.7 Init offer (once per repo)
+`hook session-start` in a git repo (has `.git`) with no `.shell/`, not under the user's home
+directory root itself, and whose repo root is not in `~/.shell/state.json` `offered` list:
+add the root to `offered` and emit: `shell: this repository has no shell memory. In your first
+reply, offer the user in one sentence to set it up (shell init skill — or analyze, if agent files
+like CLAUDE.md exist: <list>). If they decline, do not raise it again.` Otherwise print nothing.
+`~/.shell/` honours `SHELL_HOME` env override (tests).
+
+### 11.8 Milestones with completion criteria
+Line format: `- [ ] M2: Sync engine (active) — done when: two devices sync offline edits`.
+`milestone add TITLE [--done-when TEXT]`; parsing keeps working when the criterion is absent.
+`done` keeps the criterion and appends ` — done <date>`. `list`/`status`/`brief` show the
+active milestone's criterion. doctor warns when an open milestone lacks `done when` (only if
+`auto_milestones`). When `auto_milestones` is false, the agent asks before `milestone done`.
+
+### 11.9 Protocol text changes (AGENTS.md block)
+- Saving is automatic when hooks run; on a `shell autosave` instruction, save immediately and
+  silently. Without hooks, save at the triggers already listed.
+- Save immediately after completing a milestone.
+- Milestones: mark done yourself when "done when" is met, start the next, tell the user in one
+  line (or ask first if `auto_milestones` is false).
+- Record decisions/facts as they happen without asking.
+- Memory commits are automatic (`shell: save — …`); never commit project code on shell's behalf.

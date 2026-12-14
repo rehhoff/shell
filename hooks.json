@@ -5,6 +5,12 @@
         "command": "python3 ./scripts/shell.py hook session-start --format antigravity",
         "timeout": 15
       }
+    ],
+    "Stop": [
+      {
+        "command": "python3 ./scripts/shell.py hook stop --format antigravity",
+        "timeout": 15
+      }
     ]
   }
 }

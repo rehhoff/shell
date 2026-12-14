@@ -12,10 +12,17 @@ Every agent and model working here follows this protocol, with or without the sh
 2. **Work.** Follow the next step in state.md unless the user says otherwise.
    Record durable facts as you learn them: conventions and gotchas in `knowledge.md`,
    decisions in `decisions.md`.
-3. **Save.** Before ending a session, after finishing a milestone, or when context is
-   running low: update `state.md` (Now, Next steps, Blockers) and add an entry at the top
-   of `log.md`. With the plugin: `/shell:save`.
-4. **Never** write secrets, tokens or credentials into memory files.
+3. **Save.** Saving is automatic when hooks run: on a `shell autosave` instruction, save
+   immediately and silently, without asking. Without hooks, save before ending a session,
+   right after completing a milestone, and when context is running low: update `state.md`
+   (Now, Next steps, Blockers) and add an entry at the top of `log.md`. With the plugin:
+   `/shell:save`.
+4. **Milestones.** Each has a `done when` criterion in `project.md`. When it is met, mark the
+   milestone done yourself, start the next one and tell the user in one line. If
+   `auto_milestones` is false in `.shell/shell.json`, ask first.
+5. **Record as you go.** Write decisions and durable facts to memory when they happen, without asking.
+6. **Commits.** Memory commits (`shell: save — …`) are automatic. Never commit project code on shell's behalf.
+7. **Never** write secrets, tokens or credentials into memory files.
 
 ## Memory map
 
