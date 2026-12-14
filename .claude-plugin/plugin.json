@@ -1,0 +1,19 @@
+{
+  "name": "shell",
+  "displayName": "shell",
+  "version": "0.1.0",
+  "description": "Model-agnostic persistent agent memory: swap Claude, Codex or Gemini/Antigravity without re-explaining the project.",
+  "author": {
+    "name": "rehhoff"
+  },
+  "homepage": "https://github.com/rehhoff/shell",
+  "repository": "https://github.com/rehhoff/shell",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "agents",
+    "context",
+    "handoff",
+    "agents-md"
+  ]
+}

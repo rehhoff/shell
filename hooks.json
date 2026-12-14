@@ -1,0 +1,10 @@
+{
+  "shell-memory": {
+    "SessionStart": [
+      {
+        "command": "python3 ./scripts/shell.py hook session-start --format antigravity",
+        "timeout": 15
+      }
+    ]
+  }
+}

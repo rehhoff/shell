@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "shell_version": "{{VERSION}}",
+  "project": "{{PROJECT}}",
+  "created": "{{DATE}}",
+  "log_keep": 15,
+  "brief_max_chars": 6000,
+  "brief_log_entries": 3,
+  "stale_commits": 5
+}

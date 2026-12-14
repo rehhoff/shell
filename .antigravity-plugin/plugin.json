@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "shell",
+  "displayName": "shell",
+  "version": "0.1.0",
+  "description": "Model-agnostic persistent agent memory: swap Claude, Codex or Gemini/Antigravity without re-explaining the project.",
+  "suggestedPrompts": [
+    "Set up shell memory in this repository",
+    "Analyze this repository for shell",
+    "Save this session to shell memory"
+  ]
+}
