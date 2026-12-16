@@ -6,7 +6,7 @@ description: Record an architecture decision (ADR) in shell memory with context,
 # shell decide
 
 ## Script
-Run commands as `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" <cmd>`.
+Run commands as `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" <cmd>`. If `python3` is not found, use `python`.
 If `${CLAUDE_PLUGIN_ROOT}` is not substituted on this host, the script is at `../../scripts/shell.py` relative to this SKILL.md.
 If Python 3 is not available, do the same steps by editing `.shell/memory/decisions.md` directly, as described below.
 In this skill, `shell.py` means that command.

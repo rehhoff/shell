@@ -6,7 +6,7 @@ description: Checkpoint the session into shell memory (state, log, knowledge, de
 # shell save
 
 ## Script
-Run commands as `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" <cmd>`.
+Run commands as `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" <cmd>`. If `python3` is not found, use `python`.
 If `${CLAUDE_PLUGIN_ROOT}` is not substituted on this host, the script is at `../../scripts/shell.py` relative to this SKILL.md.
 If Python 3 is not available, do the same steps by editing files directly, as described below.
 In this skill, `shell.py` means that command.
@@ -30,7 +30,7 @@ When a `shell autosave` instruction (from the Stop hook) triggered this skill:
 6. Run `shell.py save --by "<your agent/model name>" --summary "<one line>" --item "<fact>" --item "<fact>"`.
    - Summary: one factual line. Each `--item`: one short factual bullet (what changed, what is open).
    - No Python: set `updated`, `head` (`git rev-parse --short HEAD`) and `by` in the `state.md` frontmatter. Add an entry at the top of `log.md`: `## YYYY-MM-DD HH:MM · <by> · <head>`, then the summary and `- item` bullets. If `log.md` has more than 15 entries, move the oldest verbatim to `.shell/archive/log-YYYY.md`.
-   - The command also commits memory automatically (`shell: save — <summary>`, only `.shell/`, `AGENTS.md`, `CLAUDE.md`; never pushes) unless `auto_commit` is false in `.shell/shell.json` or you pass `--no-commit`. Report a commit warning or skip reason if it prints one.
+   - The command also commits memory automatically (`shell: save — <summary>`, only `.shell/`, `AGENTS.md`, `CLAUDE.md`; never pushes) unless `auto_commit` is false in `.shell/shell.json` or you pass `--no-commit`. Report a commit warning or skip reason if it prints one. If it warns about a possible secret, remove the secret from that file and save again.
 7. Run `shell.py doctor`. Fix errors.
 8. Commits of memory are automatic: do not ask about them. If `auto_commit` is false, tell the user the memory files are saved but not committed. Never commit project code.
 

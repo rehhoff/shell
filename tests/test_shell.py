@@ -25,14 +25,14 @@ class Base(unittest.TestCase):
 
     # -- helpers
     def env(self):
-        env = dict(os.environ, HOME=self.home, SHELL_HOME=os.path.join(self.home, ".shell"),
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, SHELL_HOME=os.path.join(self.home, ".shell"),
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
         env.pop("CLAUDE_PROJECT_DIR", None)
         return env
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git"] + list(args), cwd=cwd or self.root, env=self.env(), check=True,
-                              capture_output=True, text=True).stdout
+                              capture_output=True, text=True, encoding="utf-8").stdout
 
     def init_git(self):
         self.git("init", "-q")
@@ -892,6 +892,127 @@ class ShellHomeTests(Base):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("### Tone", self.read("AGENTS.md"))
         self.assertNotIn("### Communication", self.read("AGENTS.md"))
+
+
+class AuditRegressionTests(AutosaveBase):
+    def test_crlf_memory_parses_and_edits(self):
+        self.initialized()
+        self.ok("milestone", "add", "First", "--done-when", "it works")
+        self.ok("milestone", "start", "M1")
+        self.write(".shell/memory/project.md", self.mem("project").replace("\r\n", "\n").replace("\n", "\r\n"))
+        item = json.loads(self.ok("milestone", "list", "--json").stdout)[0]
+        self.assertEqual((item["title"], item["active"], item["done_when"]), ("First", True, "it works"))
+        self.ok("milestone", "done", "M1")
+        self.assertRegex(self.mem("project"), r"- \[x\] M1: First — done when: it works — done [\d-]+\n")
+
+    def test_secret_blocks_auto_commit(self):
+        self.ready()
+        clean = self.mem("knowledge")
+        head = self.git("rev-parse", "HEAD")
+        for key in ("sk-" + "ant-api03-" + "aB3-" + "x9" * 20, "sk-" + "proj-" + "a1" * 20, "github_" + "pat_" + "a1" * 20):
+            self.write(".shell/memory/knowledge.md", clean + key + "\n")
+            commit = json.loads(self.ok("save", "--by", "t", "--summary", "s", "--json").stdout)["commit"]
+            self.assertEqual(commit["status"], "warning")
+            self.assertIn("knowledge.md", commit["reason"])
+            self.assertNotIn(key, commit["reason"])
+            self.assertEqual(self.sh("doctor").returncode, 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.write(".shell/memory/knowledge.md", clean + "use sk-some-long-component-class-name here\n")
+        commit = json.loads(self.ok("save", "--by", "t", "--summary", "s", "--json").stdout)["commit"]
+        self.assertEqual(commit["status"], "committed")
+
+    def test_ignored_claude_md_does_not_stop_commits(self):
+        self.init_git()
+        self.write(".gitignore", "CLAUDE.md\n")
+        self.commit("ignore")
+        self.ok("init")
+        commit = json.loads(self.ok("save", "--by", "t", "--summary", "s", "--json").stdout)["commit"]
+        self.assertEqual(commit["status"], "committed", commit)
+        self.assertNotIn("CLAUDE.md", self.git("ls-files").split())
+
+    def test_parallel_writes_lose_nothing(self):
+        self.initialized()
+        cmd = [sys.executable, SCRIPT, "--root", self.root, "save", "--no-commit", "--by", "t", "--summary"]
+        procs = [subprocess.Popen(cmd + ["parallel %d" % i], env=self.env(), stdout=subprocess.DEVNULL) for i in range(8)]
+        self.assertEqual([p.wait() for p in procs], [0] * 8)
+        log = self.mem("log")
+        for i in range(8):
+            self.assertIn("- parallel %d\n" % i, log)
+        self.assertFalse([n for n in os.listdir(self.path(".shell", "memory")) if ".tmp-" in n])
+
+    def test_failed_write_keeps_old_file(self):
+        sys.path.insert(0, os.path.dirname(SCRIPT))
+        self.addCleanup(sys.path.remove, os.path.dirname(SCRIPT))
+        import shell
+        self.write("f.md", "old\n")
+        with self.assertRaises(TypeError):
+            shell.write_text(self.path("f.md"), None)
+        self.assertEqual(os.listdir(self.root), ["f.md"])
+        self.assertEqual(self.read("f.md"), "old\n")
+
+    def test_hook_reads_utf8_stdin(self):
+        self.root = os.path.join(self._tmp.name, "Nør")
+        os.makedirs(self.root)
+        self.initialized()
+        data = json.dumps({"cwd": self.root}, ensure_ascii=False)
+        out = self.sh("hook", "session-start", stdin=data, root=False, cwd=self._tmp.name).stdout
+        self.assertIn("shell briefing", out)
+
+    def test_multiline_summary_stays_one_entry(self):
+        self.initialized()
+        self.ok("save", "--by", "t", "--summary", "a\n## b", "--item", "c\n## d")
+        self.assertIn("- a ## b\n- c ## d\n", self.mem("log"))
+
+    def test_wrong_config_types_fall_back(self):
+        self.initialized()
+        self.write(".shell/shell.json", '{"project": 5, "log_keep": "x", "brief_log_entries": 1.5, "brief_max_chars": null,'
+                                        ' "stale_commits": []}')
+        self.ok("save", "--by", "t", "--summary", "s")
+        self.ok("brief")
+        self.ok("status")
+
+
+class VerifyRegressionTests(Base):
+    def test_crlf_checkout_is_unchanged(self):
+        self.init_git()
+        self.git("config", "core.autocrlf", "true")
+        self.write("a.txt", "x\r\ny\r\n")
+        self.write("CLAUDE.md", "- Use tabs\r\n")
+        self.commit("crlf")
+        self.ok("snapshot")
+        self.ok("init", "--adopt")
+        snap = self.path(".git", "shell-snapshot.json")
+        self.ok("verify", "--snapshot", snap)
+        self.write("a.txt", "changed\r\n")
+        self.assertIn("modified: a.txt", self.sh("verify", "--snapshot", snap).stdout)
+
+    def test_submodule(self):
+        sub = os.path.join(self._tmp.name, "sub")
+        os.makedirs(sub)
+        self.git("init", "-q", cwd=sub)
+        self.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "s", cwd=sub)
+        self.init_git()
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.replace(os.sep, "/"), "vendor")
+        self.commit("sub")
+        self.ok("snapshot")
+        self.ok("init")
+        self.ok("verify", "--snapshot", self.path(".git", "shell-snapshot.json"))
+
+    def test_lost_negation_is_missing_but_added_wording_is_not(self):
+        self.init_git()
+        self.write("CLAUDE.md", "- use npm\n- Ship beta\n- Pick SQLite\n")
+        self.commit("c")
+        self.ok("snapshot")
+        self.ok("init", "--adopt")
+        self.write("CLAUDE.md", "")
+        self.ok("sync")
+        self.write("AGENTS.md", self.read("AGENTS.md") + "\n- never use npm\n")
+        self.ok("milestone", "add", "Ship beta", "--done-when", "it ships")
+        self.ok("milestone", "start", "M1")
+        self.ok("decide", "--title", "DB", "--context", "c", "--decision", "Pick SQLite", "--consequences", "x")
+        data = json.loads(self.sh("verify", "--snapshot", self.path(".git", "shell-snapshot.json"), "--json").stdout)
+        self.assertEqual([m["text"] for m in data["missing"]], ["- use npm"])
 
 
 if __name__ == "__main__":

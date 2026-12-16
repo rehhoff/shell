@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-start --format claude",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-start --format claude || python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-start --format claude",
+            "commandWindows": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-start --format claude",
             "timeout": 15
           }
         ]
@@ -17,7 +18,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook stop --format claude",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook stop --format claude || python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook stop --format claude",
+            "commandWindows": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook stop --format claude",
             "timeout": 15
           }
         ]
@@ -28,7 +30,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook pre-compact --format claude",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook pre-compact --format claude || python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook pre-compact --format claude",
+            "commandWindows": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook pre-compact --format claude",
             "timeout": 10
           }
         ]
@@ -39,7 +42,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-end --format claude",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-end --format claude || python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-end --format claude",
+            "commandWindows": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/shell.py\" hook session-end --format claude",
             "timeout": 3
           }
         ]

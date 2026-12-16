@@ -5,6 +5,7 @@ Single file, Python >= 3.8, standard library only.
 Exit codes: 0 ok, 1 check failed, 2 usage error, 3 refused.
 """
 import argparse
+import contextlib
 import copy
 import datetime
 import hashlib
@@ -14,7 +15,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 VERSION = "0.2.0"
@@ -44,7 +44,9 @@ SECRET_PATTERNS = [
     ("private key", re.compile(r"-----BEGIN .*PRIVATE KEY-----")),
     ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("GitHub token", re.compile(r"ghp_[A-Za-z0-9]{36}")),
-    ("API key (sk-)", re.compile(r"sk-[A-Za-z0-9]{20,}")),
+    ("GitHub token", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+    # Covers sk-ant-... and sk-proj-...; the unbroken run of 20 keeps kebab-case words out.
+    ("API key (sk-)", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]*[A-Za-z0-9_]{20,}")),
     ("Slack token", re.compile(r"xox[bp]-")),
 ]
 
@@ -66,9 +68,63 @@ def read_text(path):
 
 
 def write_text(path, text):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
-        fh.write(text)
+    """Atomic write (temp file + rename): a killed process never leaves a truncated file."""
+    path = os.path.realpath(path)  # write through a symlink instead of replacing it
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+            fh.write(text)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows: another process has the file open for a moment
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def read_lf(path):
+    return read_text(path).replace("\r\n", "\n")
+
+
+def one_line(text):
+    return " ".join(text.split())
+
+
+@contextlib.contextmanager
+def memory_lock(root, wait=15):
+    """Serialize read-modify-write of memory files between processes; the OS drops the lock if we die."""
+    path = os.path.join(root, SHELL_DIR, "shell.json")
+    if not os.path.isfile(path):
+        yield
+        return
+    with open(path, "rb") as fh:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(1 << 30)  # Windows locks block readers, so lock a byte far past the end
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                if time.monotonic() >= deadline:
+                    raise ShellError("another shell process is writing memory: try again", 1)
+                time.sleep(0.05)
+            except OSError:  # filesystem without lock support
+                break
+        yield  # closing the file releases the lock
 
 
 def now():
@@ -79,20 +135,26 @@ def emit(obj):
     print(json.dumps(obj, indent=2, ensure_ascii=False))
 
 
-def age_text(iso):
+def minutes_since(iso):
     try:
         then = datetime.datetime.fromisoformat(iso)
     except (ValueError, TypeError):
-        return "unknown age"
+        return None
     current = datetime.datetime.now(then.tzinfo) if then.tzinfo else datetime.datetime.now()
-    secs = int((current - then).total_seconds())
-    if secs < 60:
+    return (current - then).total_seconds() / 60.0
+
+
+def age_text(iso):
+    minutes = minutes_since(iso)
+    if minutes is None:
+        return "unknown age"
+    if minutes < 1:
         return "just now"
-    if secs < 3600:
-        return "%dm ago" % (secs // 60)
-    if secs < 86400:
-        return "%dh ago" % (secs // 3600)
-    return "%dd ago" % (secs // 86400)
+    if minutes < 60:
+        return "%dm ago" % minutes
+    if minutes < 1440:
+        return "%dh ago" % (minutes // 60)
+    return "%dd ago" % (minutes // 1440)
 
 
 def git_run(root, args, timeout=10):
@@ -169,12 +231,16 @@ def mem_path(root, name):
 
 def read_mem(root, name):
     path = mem_path(root, name)
-    return read_text(path) if os.path.isfile(path) else ""
+    return read_lf(path) if os.path.isfile(path) else ""
 
 
 def merge_config(cfg, data):
-    """Overlay user data on defaults; wrong-typed autosave/auto_* values fall back to the defaults."""
+    """Overlay user data on defaults; wrong-typed values fall back to the defaults."""
     cfg.update({k: v for k, v in data.items() if k not in ("autosave", "auto_commit", "auto_milestones")})
+    for key, floor in (("log_keep", 1), ("brief_max_chars", 1), ("brief_log_entries", 0), ("stale_commits", 1)):
+        if type(cfg[key]) is not int or cfg[key] < floor:
+            cfg[key] = DEFAULT_CONFIG[key]
+    cfg["project"] = str(cfg["project"])
     auto = dict(DEFAULT_CONFIG["autosave"])
     given = data.get("autosave")
     if isinstance(given, dict):
@@ -465,12 +531,6 @@ def sha256_file(path):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-def blob_hash(path):
-    """git blob id of a working-tree path (no clean/smudge filters applied)."""
-    data = os.readlink(path).encode() if os.path.islink(path) else open(path, "rb").read()
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
 # --------------------------------------------------------------------------- autosave: fingerprint, state, auto-commit
 
 def git_dir(root, timeout=10):
@@ -495,7 +555,7 @@ def fingerprint(root, timeout=10):
         return None
     if code == 0:  # a repository without commits has neither a last commit nor a diff against HEAD
         last = git(root, "log", "-1", "--format=%H", *NONMEM, timeout=timeout)
-        diff = git(root, "--no-optional-locks", "diff", "HEAD", "--no-ext-diff", "--binary", *NONMEM,
+        diff = git(root, "--no-optional-locks", "diff", "HEAD", "--no-ext-diff", "--full-index", *NONMEM,
                    timeout=timeout)
         if last is None or diff is None:
             return None
@@ -512,10 +572,11 @@ def fingerprint(root, timeout=10):
     return digest.hexdigest()
 
 
-def change_summary(root, timeout=10):
-    """(changed tracked files, untracked files), shell's own files excluded."""
-    changed = git(root, "--no-optional-locks", "diff", "HEAD", "--name-only", "-z", *NONMEM, timeout=timeout)
-    others = git(root, "ls-files", "--others", "--exclude-standard", "-z", *NONMEM, timeout=timeout)
+def change_summary(root, timeout=10, spec=NONMEM):
+    """(changed tracked files, untracked files); by default shell's own files are excluded."""
+    changed = git(root, "--no-optional-locks", "diff", "HEAD", "--name-only", "--relative", "-z", *spec,
+                  timeout=timeout)
+    others = git(root, "ls-files", "--others", "--exclude-standard", "-z", *spec, timeout=timeout)
     split = lambda out: sorted(n for n in (out or "").split("\0") if n)  # noqa: E731
     return split(changed), split(others)
 
@@ -547,21 +608,6 @@ def read_autosave(path):
     return state
 
 
-def write_autosave(path, state):
-    """Atomic write: temp file in the same directory, then rename."""
-    fd, tmp = tempfile.mkstemp(prefix=".shell-autosave-", dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def memory_is_behind(root, timeout=10):
     """True when non-memory commits exist that state.md `head` does not cover."""
     newest = git(root, "log", "-1", "--format=%H", *NONMEM, timeout=timeout)
@@ -586,7 +632,7 @@ def mark_saved(root):
         return
     state = dict(AUTOSAVE_DEFAULT)
     state.update(saved_fp=cur, last_fp=cur, saved_at=now().isoformat())
-    write_autosave(path, state)
+    write_text(path, json.dumps(state))
 
 
 def unsaved_info(root):
@@ -620,15 +666,19 @@ def auto_commit(root, cfg, summary, timeout=10, force_off=None):
     for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"):
         if os.path.exists(os.path.join(gd, marker)):
             return skipped("merge/rebase/cherry-pick/revert/bisect in progress")
-    paths = [p for p in MEMORY_PATHS if os.path.exists(os.path.join(root, p))]
+    changed, others = change_summary(root, timeout, ["--"] + list(MEMORY_PATHS))
+    files = changed + others  # git-ignored files are not listed
+    paths = [p for p in MEMORY_PATHS if os.path.exists(os.path.join(root, p))
+             and any(f == p or f.startswith(p + "/") for f in files)]
     if not paths:
-        return skipped("no memory paths")
+        return skipped("nothing to commit (no changes, or memory is git-ignored)")
+    secrets = find_secrets(root, files)
+    if secrets:
+        return {"status": "warning", "reason": "possible secret in %s (%s): remove it, then save again" % secrets[0]}
     code, _, err = git_run(root, ["add", "--"] + paths, timeout)
     if code != 0:
-        return {"status": "warning", "reason": "git add failed: " + (err.strip().splitlines() or ["?"])[-1]}
-    code, out, _ = git_run(root, ["status", "--porcelain", "--"] + paths, timeout)
-    if code == 0 and not out.strip():
-        return skipped("nothing to commit")
+        lines = [ln for ln in err.strip().splitlines() if not ln.startswith("warning:")]
+        return {"status": "warning", "reason": "git add failed: " + (lines or ["?"])[-1]}
     message = "shell: save — " + (summary.strip().splitlines() or [""])[0][:200]
     code, out, err = git_run(root, ["commit", "-q", "-m", message, "--only", "--"] + paths, timeout)
     if code != 0:
@@ -646,6 +696,17 @@ def commit_text(result):
 
 
 # --------------------------------------------------------------------------- doctor
+
+def find_secrets(root, rels):
+    """[(path, secret kind)] for every listed file that holds a secret-like string."""
+    out = []
+    for rel in rels:
+        path = os.path.join(root, rel)
+        if os.path.isfile(path):
+            text = read_text(path)
+            out += [(rel, label) for label, rx in SECRET_PATTERNS if rx.search(text)]
+    return out
+
 
 def diagnose(root):
     findings = []
@@ -688,20 +749,15 @@ def diagnose(root):
                 not shim and prefs_ok and norm_body(found[2]) != norm_body(render_agents_body(root))):
             add("block-outdated", "warn", "%s managed block is outdated: run sync" % name, name)
 
-    # Secrets.
-    scanned = [os.path.join(SHELL_DIR, "memory", n + ".md") for n in MEMORY_NAMES]
-    scanned += [os.path.join(SHELL_DIR, "preferences.md"), "AGENTS.md", "CLAUDE.md"]
-    for rel in scanned:
+    # Secrets and size.
+    memory = ["%s/memory/%s.md" % (SHELL_DIR, n) for n in MEMORY_NAMES] + [SHELL_DIR + "/preferences.md"]
+    for rel, label in find_secrets(root, memory + list(ROOT_MANAGED)):
+        add("secret", "error", "%s looks like it contains a secret (%s)" % (rel, label), rel)
+    for rel in memory:
         path = os.path.join(root, rel)
-        if os.path.isfile(path):
-            text = read_text(path)
-            for label, rx in SECRET_PATTERNS:
-                if rx.search(text):
-                    add("secret", "error", "%s looks like it contains a secret (%s)" % (rel, label),
-                        rel.replace(os.sep, "/"))
-            if rel.startswith(SHELL_DIR) and len(text) > LARGE_FILE_CHARS:
-                add("large-file", "warn", "%s has %d chars (> %d)" % (rel, len(text), LARGE_FILE_CHARS),
-                    rel.replace(os.sep, "/"))
+        size = len(read_text(path)) if os.path.isfile(path) else 0
+        if size > LARGE_FILE_CHARS:
+            add("large-file", "warn", "%s has %d chars (> %d)" % (rel, size, LARGE_FILE_CHARS), rel)
 
     # Memory content.
     project, state = read_mem(root, "project"), read_mem(root, "state")
@@ -1019,20 +1075,6 @@ def cmd_brief(args, root):
     return 0
 
 
-def resolve_hook_root(args, data):
-    """First candidate directory (stdin cwd, workspacePaths, env, cwd) that contains .shell/."""
-    cands = [getattr(args, "root", None), data.get("cwd")]
-    paths = data.get("workspacePaths")
-    cands += paths if isinstance(paths, list) else []
-    cands += [os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()]
-    for cand in cands:
-        if isinstance(cand, str) and cand and os.path.isdir(cand):
-            root = find_root(cand)
-            if os.path.isdir(shell_path(root)):
-                return root
-    return None
-
-
 HOOK_FORMATS = ("claude", "codex", "antigravity")
 
 
@@ -1041,7 +1083,7 @@ def read_hook_input():
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
-        data = json.loads(sys.stdin.read() or "{}")
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig") or "{}")  # not the Windows code page
     except Exception:  # noqa: BLE001
         return {}
     return data if isinstance(data, dict) else {}
@@ -1088,8 +1130,7 @@ def init_offer(args, data):
         pass
     if real in offered:
         return None
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
-    write_autosave(state_path, {"offered": offered + [real]})  # record first: never offer twice
+    write_text(state_path, json.dumps({"offered": offered + [real]}))  # record first: never offer twice
     found = [src["path"] for src in leftover_sources(root, find_sources(root))]
     how = "shell init skill"
     if found:
@@ -1098,17 +1139,10 @@ def init_offer(args, data):
             "set it up (%s). If they decline, do not raise it again." % how)
 
 
-def minutes_since(iso):
-    try:
-        then = datetime.datetime.fromisoformat(iso)
-    except (ValueError, TypeError):
-        return None
-    current = datetime.datetime.now(then.tzinfo) if then.tzinfo else datetime.datetime.now()
-    return (current - then).total_seconds() / 60.0
-
-
 def autosave_text(cfg):
-    script = 'python3 "%s"' % os.path.abspath(__file__)
+    # Name the interpreter that is running: python.org installs on Windows have no python3.
+    python = os.path.splitext(os.path.basename(sys.executable or "python3"))[0]
+    script = '%s "%s"' % (python, os.path.abspath(__file__))
     if cfg["auto_milestones"]:
         miles = ('(3) if the active milestone\'s "done when" is met, run milestone done and start the next one, '
                  "and tell the user in one line, ")
@@ -1137,7 +1171,7 @@ def hook_stop(args, data, root):
     if cur == state["saved_fp"] and not state["force"]:
         state.update(last_fp=cur, pending_turns=0, first_unsaved_at=None)
         if state != original:
-            write_autosave(path, state)
+            write_text(path, json.dumps(state))
         return None
     if cur != state["last_fp"]:
         state["pending_turns"] += 1
@@ -1146,7 +1180,7 @@ def hook_stop(args, data, root):
     waited = minutes_since(state["first_unsaved_at"])
     triggered = (state["force"] or state["pending_turns"] >= auto["min_turns"]
                  or (waited is not None and waited >= auto["max_minutes"]))
-    write_autosave(path, state)
+    write_text(path, json.dumps(state))
     return autosave_text(cfg) if triggered else None
 
 
@@ -1160,7 +1194,7 @@ def hook_pre_compact(args, data, root):
     state = read_autosave(path) or fresh_autosave(root, cur)
     if cur != state["saved_fp"]:
         state["force"] = True
-    write_autosave(path, state)
+    write_text(path, json.dumps(state))
 
 
 def hook_session_end(args, data, root):
@@ -1191,11 +1225,12 @@ def hook_session_end(args, data, root):
     stamp = now()
     entry = "\n".join(["## %s · auto (session ended unsaved) · %s" % (
         stamp.strftime("%Y-%m-%d %H:%M"), out.strip() if out and out.strip() else "-")] + ["- " + b for b in bullets])
-    prepend_log_entry(root, cfg, entry, stamp)
-    state["auto_logged_fp"] = cur
-    write_autosave(path, state)
-    if time.monotonic() - started < 1.5:
-        auto_commit(root, cfg, "auto (session ended unsaved)", timeout=1)
+    with memory_lock(root, wait=0.5):
+        prepend_log_entry(root, cfg, entry, stamp)
+        state["auto_logged_fp"] = cur
+        write_text(path, json.dumps(state))
+        if time.monotonic() - started < 1.5:
+            auto_commit(root, cfg, "auto (session ended unsaved)", timeout=1)
 
 
 def cmd_hook(args, _root):
@@ -1273,7 +1308,7 @@ def prepend_log_entry(root, cfg, entry, stamp):
     text = set_frontmatter(read_mem(root, "log"), {"updated": stamp.isoformat()})
     header, entries = split_log(text)
     entries.insert(0, entry)
-    keep = max(1, int(cfg["log_keep"]))
+    keep = cfg["log_keep"]
     moved, entries = entries[keep:], entries[:keep]
     by_year = {}
     for old in moved:
@@ -1282,7 +1317,7 @@ def prepend_log_entry(root, cfg, entry, stamp):
     for year, items in by_year.items():
         archive = shell_path(root, "archive", "log-%s.md" % year)
         if os.path.isfile(archive):
-            arch_header, arch_entries = split_log(read_text(archive))
+            arch_header, arch_entries = split_log(read_lf(archive))
         else:
             arch_header = "---\nshell: log\nupdated: %s\n---\n# Session log archive (%s)" % (stamp.isoformat(), year)
             arch_entries = []
@@ -1300,7 +1335,7 @@ def cmd_save(args, root):
     write_text(state_path, set_frontmatter(read_mem(root, "state"),
                                            {"updated": stamp.isoformat(), "head": head, "by": args.by}))
     heading = "## %s · %s · %s" % (stamp.strftime("%Y-%m-%d %H:%M"), args.by, head)
-    entry = "\n".join([heading, "- " + args.summary] + ["- " + item for item in args.item])
+    entry = "\n".join([heading] + ["- " + one_line(text) for text in [args.summary] + args.item])
     moved = prepend_log_entry(root, cfg, entry, stamp)
     try:
         mark_saved(root)
@@ -1335,8 +1370,8 @@ def cmd_milestone(args, root):
         raise ShellError("project.md has no '## Milestones' section", 1)
     if args.action == "add":
         number = max([int(m["id"][1:]) for m in miles] + [0]) + 1
-        criterion = " ".join((getattr(args, "done_when", None) or "").split())
-        new = {"id": "M%d" % number, "title": " ".join(args.value.split()), "done": False, "active": False,
+        criterion = one_line(getattr(args, "done_when", None) or "")
+        new = {"id": "M%d" % number, "title": one_line(args.value), "done": False, "active": False,
                "date": None, "done_when": criterion or None}
         last = max([m["line"] for m in miles] + [i for i in range(*rng) if lines[i].strip()] + [rng[0] - 1])
         lines.insert(last + 1, render_milestone(new))
@@ -1372,7 +1407,7 @@ def cmd_decide(args, root):
     number = max([int(n) for n in re.findall(r"^## ADR-(\d+)", text, re.M)] + [0]) + 1
     adr = "ADR-%03d" % number
     block = "\n".join([
-        "## %s: %s" % (adr, args.title),
+        "## %s: %s" % (adr, one_line(args.title)),
         "- Date: %s · Status: %s" % (now().strftime("%Y-%m-%d"), args.status),
         "- Context: " + args.context, "- Decision: " + args.decision, "- Consequences: " + args.consequences])
     text = set_frontmatter(text, {"updated": now().isoformat()}).rstrip("\n") + "\n\n" + block + "\n"
@@ -1465,16 +1500,10 @@ def cmd_snapshot(args, root):
             units = content_units(read_text(full), strip_fm=src["path"].endswith(".mdc"))
             sources.append({"path": src["path"], "kind": src["kind"], "sha256": sha256_file(full),
                             "units": [list(u) for u in units]})
-    tracked = {}
-    listing = git(root, "ls-files", "-s", "-z")
-    for entry in (listing or "").split("\0"):
-        meta, sep, path = entry.partition("\t")
-        if sep:
-            tracked[path] = meta.split()[1]
     head = git(root, "rev-parse", "HEAD")
     write_text(out, json.dumps({"version": 1, "created": now().isoformat(), "head": head.strip() if head else "-",
-                                "sources": sources, "tracked": tracked}, ensure_ascii=False))
-    print("snapshot: %s (%d sources, %d tracked files)" % (out, len(sources), len(tracked)))
+                                "sources": sources}, ensure_ascii=False))
+    print("snapshot: %s (%d sources)" % (out, len(sources)))
     return 0
 
 
@@ -1509,7 +1538,13 @@ def cmd_archive(args, root):
     return 0
 
 
-def active_memory_haystack(root, extra_paths):
+# Wording the memory formats add around a migrated line, e.g. `M1: Title (active)` or `Decision: ...`.
+_ADDED = re.compile(r"^(?:m\d+|adr-\d+|context|decision|consequences): "
+                    r"|(?: \(active\))?(?: — done when: .*?)?(?: \(active\))?(?: — done \d{4}-\d\d-\d\d)?$")
+
+
+def active_memory_lines(root, extra_paths):
+    """Set of normalized lines in active memory, with and without the wording shell formats add."""
     paths = {"AGENTS.md", "CLAUDE.md", SHELL_DIR + "/preferences.md"}
     memdir = shell_path(root, "memory")
     if os.path.isdir(memdir):
@@ -1517,21 +1552,23 @@ def active_memory_haystack(root, extra_paths):
     # Nested AGENTS/CLAUDE files and any source still on disk count as active.
     paths |= {s["path"] for s in find_sources(root)}
     paths |= set(extra_paths)
-    lines = []
+    lines = set()
     for rel in sorted(paths):
         full = os.path.join(root, rel)
         if os.path.isfile(full):
-            lines += [n for n in (normalize(ln) for ln in read_text(full).splitlines()) if n]
-    return "\n".join(lines)
+            for line in read_text(full).splitlines():
+                norm = normalize(line)
+                lines |= {norm, normalize(_ADDED.sub("", norm))}
+    return lines
 
 
 def cmd_verify(args, root):
     if not os.path.isfile(args.snapshot):
         raise ShellError("snapshot not found: %s" % args.snapshot, 2)
     snap = json.loads(read_text(args.snapshot))
-    haystack = active_memory_haystack(root, [s["path"] for s in snap["sources"]])
+    active = active_memory_lines(root, [s["path"] for s in snap["sources"]])
     missing = [{"source": s["path"], "line": no, "text": raw}
-               for s in snap["sources"] for norm, raw, no in s["units"] if norm not in haystack]
+               for s in snap["sources"] for norm, raw, no in s["units"] if norm not in active]
 
     allowed = {s["path"] for s in snap["sources"]} | {os.path.normpath(a).replace(os.sep, "/") for a in args.allow}
 
@@ -1539,14 +1576,15 @@ def cmd_verify(args, root):
         return (path.startswith(SHELL_DIR + "/") or os.path.basename(path) in ROOT_MANAGED
                 or any(path == a or path.startswith(a.rstrip("/") + "/") for a in allowed))
     changed = []
-    for path, blob in sorted(snap["tracked"].items()):
-        if is_allowed(path):
-            continue
-        full = os.path.join(root, path)
-        if not os.path.lexists(full):
-            changed.append({"path": path, "reason": "deleted"})
-        elif blob_hash(full) != blob:
-            changed.append({"path": path, "reason": "modified"})
+    if snap["head"] != "-":
+        # git compares, so line-ending conversion and submodules are handled. Added files are fine.
+        diff = git(root, "diff", snap["head"], "--name-status", "--no-renames", "--relative", "--diff-filter=MTD",
+                   "--ignore-submodules=dirty", "-z", timeout=120)
+        if diff is None:
+            raise ShellError("cannot compare with snapshot commit %s" % snap["head"], 1)
+        parts = diff.split("\0")
+        changed = [{"path": path, "reason": "deleted" if kind == "D" else "modified"}
+                   for kind, path in zip(parts[::2], parts[1::2]) if not is_allowed(path)]
     doctor_errors = [f for f in diagnose(root) if f["level"] == "error"]
     ok = not (missing or changed or doctor_errors)
     if args.json:
@@ -1648,7 +1686,9 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     root = os.path.abspath(args.root) if args.root else find_root(os.getcwd())
     try:
-        return COMMANDS[args.cmd](args, root)
+        writes = args.cmd in ("save", "decide", "milestone") and getattr(args, "action", "") != "list"
+        with memory_lock(root) if writes else contextlib.nullcontext():
+            return COMMANDS[args.cmd](args, root)
     except ShellError as exc:
         sys.stderr.write("shell: %s\n" % exc)
         return exc.code

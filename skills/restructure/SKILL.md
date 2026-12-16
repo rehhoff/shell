@@ -6,7 +6,7 @@ description: Losslessly migrate existing agent context (CLAUDE.md, GEMINI.md, .c
 # shell restructure
 
 ## Script
-Run commands as `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" <cmd>`.
+Run commands as `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" <cmd>`. If `python3` is not found, use `python`.
 If `${CLAUDE_PLUGIN_ROOT}` is not substituted on this host, the script is at `../../scripts/shell.py` relative to this SKILL.md.
 If Python 3 is not available, do the same steps by hand. Copy files for the archive, compare content line by line for verify, and use git for the rest. Each step below says what to do.
 In this skill, `shell.py` means that command. `<date>` means today, `YYYY-MM-DD`.
@@ -32,7 +32,7 @@ In this skill, `shell.py` means that command. `<date>` means today, `YYYY-MM-DD`
 3. Snapshot. Run `shell.py snapshot`. The default file is `<git-dir>/shell-snapshot.json`, inside `.git`, so it is untracked. Call this file `<snapshot>` below. No Python: list the source files and keep the tag as the reference.
 4. Run `shell.py init --adopt`. It creates missing `.shell/` files and inserts the managed block at the top of an existing `AGENTS.md` and `CLAUDE.md`. Existing content stays below the block. No Python: create the files from section 1 of `docs/DESIGN.md` in the plugin, and add the block by hand.
 5. Archive. Run `shell.py archive <every source to migrate> --date <date>`. Copies go to `.shell/archive/<date>/<original path>`. No Python: copy each file verbatim to that path. Check that each copy exists before you continue.
-6. Migrate content, unit by unit. Read each source in full. Use the mapping below. Preserve wording.
+6. Migrate content, unit by unit. Read each source in full. Use the mapping below. Preserve wording: verify compares whole lines, so keep each source line as its own line.
 7. Replace sources.
    - `CLAUDE.md`: keep the managed block. Keep only genuinely host-specific content below it.
    - Other root instruction files (`GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.github/copilot-instructions.md`, ...): remove with `git rm`. They are archived and in history.
@@ -48,7 +48,7 @@ In this skill, `shell.py` means that command. `<date>` means today, `YYYY-MM-DD`
    - Part (b) fails (a non-agent file changed): revert that file with `git checkout shell-pre-restructure-<date> -- <path>`. Run verify again. If the change was a needed reference update, add the path to `--allow`.
    - Part (c) fails: run `shell.py doctor`, fix the errors, run verify again.
    - Repeat until exit 0. Never skip verify.
-   - No Python: check that each non-empty line of each source (ignoring list markers, heading marks, case and trailing punctuation) appears in active memory (`AGENTS.md`, `CLAUDE.md`, `.shell/preferences.md`, `.shell/memory/*.md`), not only in the archive. Run `git diff --stat shell-pre-restructure-<date>` and check that no non-agent file is listed.
+   - No Python: check that each non-empty line of each source (ignoring list markers, heading marks, case and trailing punctuation) appears as a whole line in active memory (`AGENTS.md`, `CLAUDE.md`, `.shell/preferences.md`, `.shell/memory/*.md`), not only in the archive. Run `git diff --stat shell-pre-restructure-<date>` and check that no non-agent file is listed.
 10. Add one entry to `.shell/memory/log.md`: "imported agent context", with the list of migrated sources, the archive path, and the `dropped:` list if any. Then run `shell.py save --by "<your agent/model name>" --summary "Restructured agent context into shell (lossless)"`.
 11. Commit on the branch: `git add -A`, then `git commit -m "shell: restructure agent context (lossless)"`. Check `git status` first. Do not add unrelated files.
 12. Report to the user.

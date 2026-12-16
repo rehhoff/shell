@@ -60,7 +60,7 @@ agy plugin install https://github.com/rehhoff/shell
 ```
 
 Notes:
-- Hooks and scripts need Python 3 on PATH (standard library only).
+- Hooks and scripts need Python 3 on PATH (standard library only), as `python3` or `python`. Antigravity hooks need `python3`.
 - Codex and Antigravity ask you to trust plugin hooks on first use (Codex: `/hooks`).
 - Without hooks, `AGENTS.md` still tells agents to read memory at session start. Without Python, the skills describe the same steps as direct file edits.
 
@@ -111,7 +111,7 @@ How it works:
 - The Stop hook counts turns that changed the project. Default: after 3 such turns, or 20 minutes after the first unsaved change, it asks the agent to update memory silently and run `save`. Unchanged turns cost nothing. A loop guard prevents repeat prompts in the same turn.
 - Before a compaction the next Stop saves immediately. If a session ends unsaved, SessionEnd writes an `auto (session ended unsaved)` log entry (script only, no model), and the next briefing says `Unsaved work since last save` so the next agent reconciles and saves.
 - Milestones carry a `done when` criterion. When it is met the agent marks the milestone done, starts the next one and tells you in one line.
-- `save` commits memory automatically: only `.shell/`, `AGENTS.md` and `CLAUDE.md`, message `shell: save — <summary>`, never your other staged files, never pushed. It skips during a merge/rebase/cherry-pick/revert/bisect and in a repo without commits. If the commit fails (for example a pre-commit hook) the files stay saved and a warning is printed. Use `save --no-commit` to skip once.
+- `save` commits memory automatically: only `.shell/`, `AGENTS.md` and `CLAUDE.md`, message `shell: save — <summary>`, never your other staged files, never pushed. It skips during a merge/rebase/cherry-pick/revert/bisect and in a repo without commits. It also refuses to commit a memory file that holds a secret-like string. If the commit fails (for example a pre-commit hook) the files stay saved and a warning is printed. Use `save --no-commit` to skip once.
 - Outside git, autosave and auto-commit are off. The briefing still works.
 
 Change the defaults in `.shell/shell.json`:
@@ -154,7 +154,7 @@ Cursor, Copilot and other tools that read `AGENTS.md` follow the same protocol w
 
 **Gemini CLI?** Gemini CLI stopped serving consumer accounts on 2026-06-18. Antigravity CLI is its successor and the supported Gemini host.
 
-**Are secrets stored?** Never. The protocol forbids it and `doctor` flags secret-like strings. Rotate any secret that reached git history.
+**Are secrets stored?** The protocol forbids it, `doctor` flags secret-like strings and auto-commit refuses them. Pattern checks cannot catch every secret. Rotate any secret that reached git history.
 
 **Several agents at the same time?** `log.md` is append-only (newest entry on top), so entries merge cleanly. `state.md` is last-writer-wins. Autosave and auto-commit keep saves frequent.
 

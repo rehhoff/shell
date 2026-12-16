@@ -154,9 +154,9 @@ Plugin root = parent of `scripts/`. Templates in `<plugin>/templates/`.
 | `brief [--format text\|json] [--max-chars N]` | Compose the session briefing (§6). |
 | `hook session-start --format claude\|codex\|antigravity` | Read stdin JSON (tolerant), resolve repo root from stdin `cwd` / `workspacePaths[0]` / env `CLAUDE_PROJECT_DIR` / cwd. No `.shell/` → print nothing, exit 0. Else emit briefing in host format (§7). Any exception → print nothing, exit 0. |
 | `analyze [--json]` | Report (§5): sources found, conformance checks, references to agent files from other files, recommendation `init` / `restructure` / `repair` / `ok`. |
-| `snapshot --out FILE` | Before-state for restructure: each agent-context source (path, sha256, content units), plus every git-tracked file path + blob hash (`git ls-files -s`), HEAD sha. Default out: `<git-dir>/shell-snapshot.json` (untracked). |
+| `snapshot --out FILE` | Before-state for restructure: each agent-context source (path, sha256, content units), plus HEAD sha. Default out: `<git-dir>/shell-snapshot.json` (untracked). |
 | `archive PATH... [--date D]` | Copy each file verbatim to `.shell/archive/<date>/<path>`. Never moves or deletes. |
-| `verify --snapshot FILE [--allow PATH...] [--json]` | (a) **Memory coverage**: every content unit from the snapshot is found in active memory (AGENTS.md, CLAUDE.md, `.shell/preferences.md`, `.shell/memory/*.md`, nested AGENTS.md/CLAUDE.md, any source still present) → list missing units; units found only in `.shell/archive/` count as missing. (b) **Project unchanged**: every snapshot-tracked file not in the agent allowlist has the same blob hash and still exists. (c) `doctor` has no errors. Exit 0 only if (a), (b), (c) pass. `--allow` adds extra paths to the allowlist (e.g. a script whose reference to CLAUDE.md was updated). |
+| `verify --snapshot FILE [--allow PATH...] [--json]` | (a) **Memory coverage**: every content unit from the snapshot is found in active memory (AGENTS.md, CLAUDE.md, `.shell/preferences.md`, `.shell/memory/*.md`, nested AGENTS.md/CLAUDE.md, any source still present) → list missing units; units found only in `.shell/archive/` count as missing. (b) **Project unchanged**: `git diff <snapshot head>` lists no modified or deleted file outside the agent allowlist. (c) `doctor` has no errors. Exit 0 only if (a), (b), (c) pass. `--allow` adds extra paths to the allowlist (e.g. a script whose reference to CLAUDE.md was updated). |
 | `doctor [--fix] [--json]` | Checks (§8). `--fix` applies only safe fixes: create missing files from templates, `sync`. |
 | `save --by AGENT --summary TEXT [--item TEXT]... [--json]` | Stamp state.md frontmatter (`updated`, `head`, `by`); prepend a log entry (summary + `- item` bullets); rotate log beyond `log_keep` entries verbatim into `.shell/archive/log-YYYY.md` (by entry year). Does not write Now/Next — the agent edits those first. |
 | `milestone list\|add TITLE\|start ID\|done ID [--json]` | Edit the checklist in project.md. `add` assigns next `M<n>`. `start` moves ` (active)` marker. `done` checks it, appends ` — done <date>`, removes active marker. |
@@ -169,8 +169,8 @@ headings markers/rules (`---`, `***`), frontmatter delimiters, managed-block mar
 Normalize: strip leading list markers (`-`, `*`, `+`, `1.`, `- [ ]`, `- [x]`, `>`),
 strip heading `#`s, lowercase, collapse whitespace, strip trailing punctuation `.:;,`.
 Keep units ≥ 3 chars. Code fence lines are units too (commands matter).
-Match: normalized unit is a substring of the normalized concatenation of active memory
-(with each line normalized the same way, joined by `\n`).
+Match: normalized unit equals a whole line of active memory, normalized the same way. Wording that
+shell formats add (`M1: `, `ADR-001: `, `Decision: `, ` (active)`, ` — done …`) is ignored.
 `.mdc`/rules files: strip their frontmatter before unitizing.
 
 ## 5. Agent-context sources (analyze / snapshot)
@@ -225,7 +225,8 @@ when head is a valid commit.
 
 Hook definitions in the plugin:
 - `hooks/hooks.json` (Claude Code + Codex, `"hooks"` wrapper, SessionStart matcher `startup|resume|clear|compact`),
-  command `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" hook session-start --format claude`.
+  command `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/shell.py" hook session-start --format claude || python <same>`;
+  `commandWindows` (Codex only) uses plain `python`.
   Codex exports `CLAUDE_PLUGIN_ROOT` for compatibility, and the output shape is identical.
 - `hooks.json` at plugin root (Antigravity; cwd = plugin root):
   `python3 ./scripts/shell.py hook session-start --format antigravity`.
@@ -235,7 +236,7 @@ Hook definitions in the plugin:
 Errors: missing `.shell/shell.json` or invalid JSON; missing memory file; AGENTS.md
 missing or without managed block; CLAUDE.md block missing `@AGENTS.md`; unbalanced
 managed markers; secrets-looking strings in memory (`-----BEGIN .*PRIVATE KEY-----`,
-`AKIA[0-9A-Z]{16}`, `ghp_[A-Za-z0-9]{36}`, `sk-[A-Za-z0-9]{20,}`, `xox[bp]-`).
+`AKIA[0-9A-Z]{16}`, `ghp_[A-Za-z0-9]{36}`, `github_pat_…`, `sk-…` including `sk-ant-…` and `sk-proj-…`, `xox[bp]-`).
 Warnings: managed block outdated (needs `sync`); `TODO(shell)` left in Goal or Next steps;
 no `(active)` milestone while open milestones exist; more than one active; state.md
 stale (commits since head ≥ `stale_commits`); log over `log_keep` entries; duplicate
@@ -307,7 +308,7 @@ Missing keys → these defaults (repos initialized with v0.1.0 keep working).
 Detects "project changed since last save", ignoring shell's own files.
 `fingerprint = sha256(` last commit touching non-memory paths
 (`git log -1 --format=%H -- . ':(exclude).shell' ':(exclude)AGENTS.md' ':(exclude)CLAUDE.md'`)
-`+` `git diff HEAD --no-ext-diff --binary` with the same excludes `+` sorted untracked files
+`+` `git diff HEAD --no-ext-diff --full-index` with the same excludes `+` sorted untracked files
 (`git ls-files --others --exclude-standard`, same excludes) each with size and mtime `)`.
 Memory-only commits (auto-commit) therefore never change the fingerprint. Non-git dir → no
 fingerprint → all autosave features off (brief still works).
@@ -321,7 +322,8 @@ fingerprint → all autosave features off (brief still works).
 `save` sets `saved_fp = last_fp = current`, resets `pending_turns`, `first_unsaved_at`, `force`.
 Missing file → treat current fingerprint as saved at first Stop (no save prompt on a clean start),
 except when state.md `head` differs from the newest non-memory commit (then `force`).
-Writes are atomic (temp file + rename). All hook paths swallow errors.
+All writes are atomic (temp file + rename). `save`, `decide`, `milestone` and the session-end entry hold
+an OS file lock on `.shell/shell.json`, so parallel agents do not lose each other's entries. All hook paths swallow errors.
 
 ### 11.4 Hooks
 
@@ -362,12 +364,13 @@ decisions → decisions.md, (3) if the active milestone's "done when" is met, ru
 and start the next one, and tell the user in one line, (4) run: <SCRIPT> save --by "<model>"
 --summary "<one line>" [--item ...]. Do not ask the user anything for this. Then finish your reply.
 ```
-`<SCRIPT>` = absolute path of the running shell.py (`python3 "<path>"`).
+`<SCRIPT>` = absolute path of the running shell.py, after the name of the running interpreter (`python3 "<path>"`).
 
 ### 11.6 Auto-commit
 After `save` (and the session-end entry), when `auto_commit` is true and the dir is a git repo:
 skip if a merge/rebase/cherry-pick/revert/bisect is in progress or HEAD is unborn;
-`git add -- .shell AGENTS.md CLAUDE.md` (only paths that exist), then
+skip with a warning if a changed memory file holds a secret-like string (§8);
+`git add -- .shell AGENTS.md CLAUDE.md` (only paths that exist, changed and are not git-ignored), then
 `git commit -m "shell: save — <summary>" --only -- <same paths>` (no `--no-verify`).
 `--only` guarantees the user's other staged changes are not included. Nothing to commit → skip.
 Commit failure (e.g. pre-commit hook) → leave files, print a warning, exit 0 (memory is still
