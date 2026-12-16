@@ -8,7 +8,7 @@
       "name": "shell",
       "source": "./",
       "description": "Model-agnostic persistent agent memory: swap Claude, Codex or Gemini/Antigravity without re-explaining the project.",
-      "version": "0.2.0"
+      "version": "0.2.1"
     }
   ]
 }

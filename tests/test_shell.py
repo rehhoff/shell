@@ -479,7 +479,7 @@ class FingerprintStopTests(AutosaveBase):
         self.assertEqual(cfg["autosave"], {"enabled": True, "min_turns": 3, "max_minutes": 20})
         self.assertIs(cfg["auto_commit"], True)
         self.assertIs(cfg["auto_milestones"], True)
-        self.assertEqual(cfg["shell_version"], "0.2.0")
+        self.assertEqual(cfg["shell_version"], "0.2.1")
 
     def test_fingerprint_ignores_memory_only_commits(self):
         self.ready()

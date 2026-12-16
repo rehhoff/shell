@@ -1,4 +1,4 @@
-# shell — design spec (v0.2.0)
+# shell — design spec (v0.2.1)
 
 `shell` makes the AI agent an interchangeable shell around a repository. All durable
 agent context (goal, milestones, state, next step, decisions, knowledge, working
@@ -78,7 +78,7 @@ Claude-specific may follow below it.
 ```json
 {
   "schema": 1,
-  "shell_version": "0.2.0",
+  "shell_version": "0.2.1",
   "project": "<name>",
   "created": "2026-12-14",
   "log_keep": 15,
